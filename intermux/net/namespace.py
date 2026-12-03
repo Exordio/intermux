@@ -26,6 +26,8 @@ PRIORITY_BASE = 500
 _LEGACY_TABLE_BASE = 200
 _RESERVED_TABLES = {0, 253, 254, 255}
 FALLBACK_METRIC = "4096"
+# nat chain inside each namespace that sends stray DNS queries to the namespace's servers.
+DNS_CHAIN = "INTERMUX_DNS"
 
 CONNECTED = "connected"
 NO_ROUTE = "no route"
@@ -365,8 +367,36 @@ def _apply_dns(ns: Namespace, iface: Interface | None, servers: list[str] | None
     if auto:
         servers = dns.auto_servers(iface, interfaces.all_interfaces()) if iface else list(dns.FALLBACK)
     dns.write_resolv_conf(ns.etc_dir, servers)
+    _redirect_dns(ns, servers)
     log.info("DNS for %s: %s%s", ns.name, ", ".join(servers), " (auto)" if auto else "")
     return servers, auto
+
+
+def _redirect_dns(ns: Namespace, servers: list[str]) -> None:
+    """Send every DNS query that leaves the namespace to its servers, whatever resolv.conf the app read.
+
+    Apps see the namespace's resolv.conf through a bind mount that ip netns exec puts over
+    /etc/resolv.conf in their mount namespace. When the host replaces that file (NetworkManager
+    writes a new one and renames it over the old one on every VPN or DHCP change), the kernel
+    drops the mount: apps started before then, and the containers they start afterwards (Steam's
+    pressure-vessel, Flatpak), read the host's servers and query them through the namespace's
+    interface, from which they may be unreachable. NAT acts on the packets, so no file matters.
+    """
+    def nat(*args: str, check: bool = True) -> str:
+        return run(IP, "netns", "exec", ns.name, IPTABLES, "-t", "nat", *args, check=check)
+
+    nat("-N", DNS_CHAIN, check=False)
+    nat("-F", DNS_CHAIN)
+    # A resolver inside the namespace itself and the namespace's own servers stay as they are,
+    # so the resolver's fallback to the second server keeps working.
+    nat("-A", DNS_CHAIN, "-d", "127.0.0.0/8", "-j", "RETURN")
+    for server in servers:
+        nat("-A", DNS_CHAIN, "-d", server, "-j", "RETURN")
+    nat("-A", DNS_CHAIN, "-j", "DNAT", "--to-destination", servers[0])
+    for protocol in ("udp", "tcp"):
+        jump = ("OUTPUT", "-p", protocol, "--dport", "53", "-j", DNS_CHAIN)
+        nat("-D", *jump, check=False)
+        nat("-A", *jump)
 
 
 def _default_route(iface: Interface) -> list[str] | None:

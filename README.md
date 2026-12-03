@@ -16,7 +16,7 @@ For every interface you pick, InterMux creates a separate network namespace and 
 2. A veth pair (`veth0_<hash>` / `veth1_<hash>`) connects the namespace to the host. The namespace gets the subnet `10.0.N.0/24`, the host end gets `10.0.N.1`, the namespace end `10.0.N.2`.
 3. On the host, `net.ipv4.ip_forward` is enabled, a `MASQUERADE` rule for the subnet on the selected interface is added, together with two `FORWARD` rules that allow traffic only between this veth and this interface. All rules carry the comment `intermux:ns_<hash>`.
 4. Policy routing: packets coming from the namespace veth get their own routing table `10000 + N` with a default route through the selected interface, selected by the rule `ip rule from 10.0.N.0/24 iif veth0_<hash>` with priority `500 + N`. Without it the traffic would leave through the host's default route. If the interface has a gateway, the route goes through it (`via <gateway>`); point-to-point interfaces without a gateway (WireGuard, some OpenVPN setups, PPP) get a route straight into the interface (`dev <interface>`). The same table always holds a fallback `unreachable default` route with metric 4096: if the interface goes away (VPN disconnected, Wi-Fi lost), the kernel removes its route and the namespace traffic hits the fallback instead of leaving through the host's default route.
-5. The namespace DNS servers are written to `/etc/netns/ns_<hash>/resolv.conf`: the ones you chose or picked automatically (see [DNS](#dns)).
+5. The namespace DNS servers are written to `/etc/netns/ns_<hash>/resolv.conf`: the ones you chose or picked automatically (see [DNS](#dns)). A NAT chain `INTERMUX_DNS` inside the namespace sends DNS queries addressed to any other server to them.
 6. The application is started with `ip netns exec ... sudo -u <user> env -i ...`, that is as your regular user, not as root, and with the environment of your desktop session: the one KDE, GNOME and others give to apps they start themselves (`systemctl --user show-environment`; without systemd, the environment of one of your graphical processes). So the app sees your profile, display, audio, D-Bus and portals, and nothing of `sudo` leaks into it. `TMPDIR` points to a separate directory under `/run/user/<uid>`, so apps in different namespaces do not find each other through IPC sockets.
 
 Root is needed only for the network setup (steps 1–5).
@@ -215,7 +215,11 @@ Local resolvers (`127.0.0.53` of `systemd-resolved`, dnsmasq and the like) are u
 
 When an app is assigned to an existing namespace with `Auto` (or without `--dns` in the CLI), its DNS stays as it is. Servers given explicitly replace the current ones.
 
-`resolv.conf` is rewritten in place, so a DNS change also applies to apps that are already running. Apps with their own cache or DNS-over-HTTPS (for example, Firefox with DoH enabled) may keep using the old servers or not use these servers at all.
+`resolv.conf` is rewritten in place, so a DNS change also applies to apps that are already running.
+
+Apps see that file through a bind mount that `ip netns exec` puts over `/etc/resolv.conf`, and the kernel drops the mount when the host replaces its own `/etc/resolv.conf`, which NetworkManager does on every VPN or DHCP change. From then on such apps, and the containers they start (Steam's pressure-vessel, Flatpak), read the host's DNS servers. So that their queries do not leak to servers the namespace did not choose, often unreachable through its interface, the `INTERMUX_DNS` chain in the `nat` table of the namespace sends every DNS query (port 53, UDP and TCP) addressed to any other server to the first server of the namespace. To see it: `sudo ip netns exec ns_<hash> iptables -t nat -S INTERMUX_DNS`.
+
+Apps with their own cache or DNS-over-HTTPS (for example, Firefox with DoH enabled) may keep using the old servers or not use these servers at all.
 
 ### Bandwidth limits
 
